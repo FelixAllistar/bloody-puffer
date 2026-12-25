@@ -1,0 +1,427 @@
+priv const X_THRESHOLD: f32 = 2.4
+priv const THETA_THRESHOLD_RADIANS: f32 = 12.0 * 2.0 * std.f32.PI / 360.0
+priv const MAX_STEPS: i32 = 200
+
+@repr(C)
+pub struct State {
+    pub x: f32
+    pub x_dot: f32
+    pub theta: f32
+    pub theta_dot: f32
+    pub tick: i32
+    pub cart_mass: f32
+    pub pole_mass: f32
+    pub pole_length: f32
+    pub gravity: f32
+    pub force_mag: f32
+    pub tau: f32
+    pub continuous: i32
+    pub episode_return: f32
+    pub rng: u32
+    pub log_perf: f32
+    pub log_episode_length: f32
+    pub log_x_term: f32
+    pub log_pole_term: f32
+    pub log_max_term: f32
+    pub log_n: f32
+    pub log_score: f32
+}
+
+@overflow(wrap)
+priv fn next_u32(seed: u32) -> u32 {
+    let x = if seed == 0 { 2463534242 } else { seed }
+    let x1 = x ^ (x << 13)
+    let x2 = x1 ^ (x1 >> 17)
+    x2 ^ (x2 << 5)
+}
+
+priv fn rand_init(rng: u32) -> (u32, f32) {
+    let next = next_u32(rng)
+    let unit = (next >> 8).to_f32() * (1.0 / 16777216.0)
+    (next, unit * 0.08 - 0.04)
+}
+
+priv fn reset_one(mut s: State) {
+    let (r1, x) = rand_init(s.rng)
+    let (r2, x_dot) = rand_init(r1)
+    let (r3, theta) = rand_init(r2)
+    let (r4, theta_dot) = rand_init(r3)
+    s.rng = r4
+    s.x = x
+    s.x_dot = x_dot
+    s.theta = theta
+    s.theta_dot = theta_dot
+    s.tick = 0
+    s.episode_return = 0.0
+}
+
+priv fn step_one(mut s: State, raw_action: f32) -> (f32, f32, f32) {
+    let a = std.f32.clamp(raw_action, -1.0, 1.0)
+    let force = if s.continuous != 0 {
+        a * s.force_mag
+    } else if a > 0.5 {
+        s.force_mag
+    } else {
+        -s.force_mag
+    }
+
+    let (sintheta, costheta) = std.f32.sin_cos(s.theta)
+    let total_mass = s.cart_mass + s.pole_mass
+    let polemass_length = total_mass + s.pole_mass
+    let temp = (force + polemass_length * s.theta_dot * s.theta_dot * sintheta) / total_mass
+    let denom = s.pole_length * (4.0 / 3.0 - total_mass * costheta * costheta / total_mass)
+    let thetaacc = (s.gravity * sintheta - costheta * temp) / denom
+    let xacc = temp - polemass_length * thetaacc * costheta / total_mass
+
+    s.x += s.tau * s.x_dot
+    s.x_dot += s.tau * xacc
+    s.theta += s.tau * s.theta_dot
+    s.theta_dot += s.tau * thetaacc
+    s.tick += 1
+
+    let x_oob = s.x < -X_THRESHOLD || s.x > X_THRESHOLD
+    let theta_oob = s.theta < -THETA_THRESHOLD_RADIANS || s.theta > THETA_THRESHOLD_RADIANS
+    let terminated = x_oob || theta_oob
+    let truncated = s.tick >= MAX_STEPS
+    let done = terminated || truncated
+
+    let reward: f32 = if done { 0.0 } else { 1.0 }
+    s.episode_return += reward
+    let terminal: f32 = if terminated { 1.0 } else { 0.0 }
+
+    if done {
+        s.log_perf += s.episode_return / 200.0
+        s.log_episode_length += s.tick.to_f32()
+        s.log_score += s.tick.to_f32()
+        if x_oob { s.log_x_term += 1.0 }
+        if theta_oob { s.log_pole_term += 1.0 }
+        if truncated { s.log_max_term += 1.0 }
+        s.log_n += 1.0
+        reset_one(mut s)
+    }
+
+    (a, reward, terminal)
+}
+
+@export("bp_cartpole_reset")
+pub fn bp_cartpole_reset(mut states: [State], mut obs: [f32]) {
+    if states.len() < 1 || obs.len() < 4 {
+        return
+    }
+    reset_one(mut states[0])
+    obs[0] = states[0].x
+    obs[1] = states[0].x_dot
+    obs[2] = states[0].theta
+    obs[3] = states[0].theta_dot
+}
+
+@export("bp_cartpole_reset_batch")
+pub fn bp_cartpole_reset_batch(mut states: [State], mut obs: [f32]) {
+    let n = states.len()
+    if obs.len() < n * 4 {
+        return
+    }
+    for i in 0..n {
+        reset_one(mut states[i])
+        let base = i * 4
+        obs[base] = states[i].x
+        obs[base + 1] = states[i].x_dot
+        obs[base + 2] = states[i].theta
+        obs[base + 3] = states[i].theta_dot
+    }
+}
+
+@export("bp_cartpole_step")
+pub fn bp_cartpole_step(
+    mut states: [State],
+    mut obs: [f32],
+    mut actions: [f32],
+    mut rewards: [f32],
+    mut terminals: [f32],
+) {
+    if states.len() < 1 || obs.len() < 4 || actions.len() < 1 || rewards.len() < 1 || terminals.len() < 1 {
+        return
+    }
+    let (clamped_a, reward, terminal) = step_one(mut states[0], actions[0])
+    actions[0] = clamped_a
+    rewards[0] = reward
+    terminals[0] = terminal
+    obs[0] = states[0].x
+    obs[1] = states[0].x_dot
+    obs[2] = states[0].theta
+    obs[3] = states[0].theta_dot
+}
+
+@export("bp_cartpole_step_batch")
+pub fn bp_cartpole_step_batch(
+    mut states: [State],
+    mut obs: [f32],
+    mut actions: [f32],
+    mut rewards: [f32],
+    mut terminals: [f32],
+) {
+    let n = states.len()
+    if obs.len() < n * 4 || actions.len() < n || rewards.len() < n || terminals.len() < n {
+        return
+    }
+    for i in 0..n {
+        let a = std.f32.clamp(actions[i], -1.0, 1.0)
+        let force = if states[i].continuous != 0 {
+            a * states[i].force_mag
+        } else if a > 0.5 {
+            states[i].force_mag
+        } else {
+            -states[i].force_mag
+        }
+
+        let (sintheta, costheta) = std.f32.sin_cos(states[i].theta)
+        let total_mass = states[i].cart_mass + states[i].pole_mass
+        let polemass_length = total_mass + states[i].pole_mass
+        let temp = (force + polemass_length * states[i].theta_dot * states[i].theta_dot * sintheta) / total_mass
+        let denom = states[i].pole_length * (4.0 / 3.0 - total_mass * costheta * costheta / total_mass)
+        let thetaacc = (states[i].gravity * sintheta - costheta * temp) / denom
+        let xacc = temp - polemass_length * thetaacc * costheta / total_mass
+
+        states[i].x += states[i].tau * states[i].x_dot
+        states[i].x_dot += states[i].tau * xacc
+        states[i].theta += states[i].tau * states[i].theta_dot
+        states[i].theta_dot += states[i].tau * thetaacc
+        states[i].tick += 1
+
+        let x_oob = states[i].x < -X_THRESHOLD || states[i].x > X_THRESHOLD
+        let theta_oob = states[i].theta < -THETA_THRESHOLD_RADIANS || states[i].theta > THETA_THRESHOLD_RADIANS
+        let terminated = x_oob || theta_oob
+        let truncated = states[i].tick >= MAX_STEPS
+        let done = terminated || truncated
+
+        let reward: f32 = if done { 0.0 } else { 1.0 }
+        states[i].episode_return += reward
+        actions[i] = a
+        rewards[i] = reward
+        terminals[i] = if terminated { 1.0 } else { 0.0 }
+
+        if done {
+            states[i].log_perf += states[i].episode_return / 200.0
+            states[i].log_episode_length += states[i].tick.to_f32()
+            states[i].log_score += states[i].tick.to_f32()
+            if x_oob { states[i].log_x_term += 1.0 }
+            if theta_oob { states[i].log_pole_term += 1.0 }
+            if truncated { states[i].log_max_term += 1.0 }
+            states[i].log_n += 1.0
+            reset_one(mut states[i])
+        }
+
+        let base = i * 4
+        obs[base] = states[i].x
+        obs[base + 1] = states[i].x_dot
+        obs[base + 2] = states[i].theta
+        obs[base + 3] = states[i].theta_dot
+    }
+}
+
+@export("bp_cartpole_step_simd8")
+pub fn bp_cartpole_step_simd8(
+    mut xs: [f32],
+    mut x_dots: [f32],
+    mut thetas: [f32],
+    mut theta_dots: [f32],
+    mut ticks: [i32],
+    mut ep_rets: [f32],
+    mut rngs: [u32],
+    mut log_ns: [f32],
+    mut obs: [f32],
+    mut actions: [f32],
+    mut rewards: [f32],
+    mut terminals: [f32],
+) {
+    let n = xs.len()
+    if obs.len() < n * 4 { return }
+    if x_dots.len() < n || thetas.len() < n || theta_dots.len() < n || ticks.len() < n || ep_rets.len() < n || rngs.len() < n || actions.len() < n || rewards.len() < n || terminals.len() < n {
+        return
+    }
+    let f_half = std.simd.f32x8.splat(0.5)
+    let f_mag = std.simd.f32x8.splat(10.0)
+    let f_neg_mag = std.simd.f32x8.splat(-10.0)
+    let f_inv_total = std.simd.f32x8.splat(1.0 / 1.1)
+    let f_pml = std.simd.f32x8.splat(1.2)
+    let f_grav = std.simd.f32x8.splat(9.8)
+    let f_half_len = std.simd.f32x8.splat(0.5)
+    let f_four_thirds = std.simd.f32x8.splat(4.0 / 3.0)
+    let f_tau = std.simd.f32x8.splat(0.02)
+    let f_one = std.simd.f32x8.splat(1.0)
+    let f_zero = std.simd.f32x8.splat(0.0)
+    let f_c_s1 = std.simd.f32x8.splat(-1.0 / 6.0)
+    let f_c_s2 = std.simd.f32x8.splat(1.0 / 120.0)
+    let f_c_c1 = std.simd.f32x8.splat(-0.5)
+    let f_c_c2 = std.simd.f32x8.splat(1.0 / 24.0)
+    let f_c_c3 = std.simd.f32x8.splat(-1.0 / 720.0)
+    let f_x_lim = std.simd.f32x8.splat(X_THRESHOLD)
+    let f_th_lim = std.simd.f32x8.splat(THETA_THRESHOLD_RADIANS)
+    let i_one = std.simd.i32x8.splat(1)
+    let i_max = std.simd.i32x8.splat(MAX_STEPS)
+
+    let i: u64 = 0
+    while i + 8 <= n {
+        let a_raw = std.simd.f32x8.load_slice(actions, i)
+        let a = std.simd.f32x8.clamp(a_raw, -1.0, 1.0)
+        std.simd.f32x8.store_slice(a, mut actions, i)
+
+        let force = std.simd.f32x8.select(a > f_half, f_mag, f_neg_mag)
+
+        let x = std.simd.f32x8.load_slice(xs, i)
+        let xd = std.simd.f32x8.load_slice(x_dots, i)
+        let th = std.simd.f32x8.load_slice(thetas, i)
+        let thd = std.simd.f32x8.load_slice(theta_dots, i)
+
+        // Exact f32 Taylor sin/cos for |theta| <= 0.21 rad (err < 4e-9)
+        let t2 = th * th
+        let sintheta = th * std.simd.f32x8.fma(t2, std.simd.f32x8.fma(t2, f_c_s2, f_c_s1), f_one)
+        let costheta = std.simd.f32x8.fma(t2, std.simd.f32x8.fma(t2, std.simd.f32x8.fma(t2, f_c_c3, f_c_c2), f_c_c1), f_one)
+
+        let temp = std.simd.f32x8.fma(f_pml * (thd * thd), sintheta, force) * f_inv_total
+        let denom = f_half_len * (f_four_thirds - costheta * costheta)
+        let thetaacc = (f_grav * sintheta - costheta * temp) / denom
+        let xacc = temp - (f_pml * (thetaacc * costheta)) * f_inv_total
+
+        let nx = std.simd.f32x8.fma(f_tau, xd, x)
+        let nxd = std.simd.f32x8.fma(f_tau, xacc, xd)
+        let nth = std.simd.f32x8.fma(f_tau, thd, th)
+        let nthd = std.simd.f32x8.fma(f_tau, thetaacc, thd)
+
+        let tk = std.simd.i32x8.wrapping_add(std.simd.i32x8.load_slice(ticks, i), i_one)
+
+        let x_oob = (nx > f_x_lim) | (-nx > f_x_lim)
+        let th_oob = (nth > f_th_lim) | (-nth > f_th_lim)
+        let term_mask = x_oob | th_oob
+        let trunc_mask = tk >= i_max
+        let done_mask = term_mask | trunc_mask
+
+        let rew = std.simd.f32x8.select(done_mask, f_zero, f_one)
+        let term = std.simd.f32x8.select(term_mask, f_one, f_zero)
+        let ret = std.simd.f32x8.load_slice(ep_rets, i) + rew
+
+        std.simd.f32x8.store_slice(nx, mut xs, i)
+        std.simd.f32x8.store_slice(nxd, mut x_dots, i)
+        std.simd.f32x8.store_slice(nth, mut thetas, i)
+        std.simd.f32x8.store_slice(nthd, mut theta_dots, i)
+        std.simd.i32x8.store_slice(tk, mut ticks, i)
+        std.simd.f32x8.store_slice(ret, mut ep_rets, i)
+        std.simd.f32x8.store_slice(rew, mut rewards, i)
+        std.simd.f32x8.store_slice(term, mut terminals, i)
+
+        let done_bits = done_mask.bitmask()
+        if done_bits != 0 {
+            let x_oob_bits = x_oob.bitmask()
+            let th_oob_bits = th_oob.bitmask()
+            let trunc_bits = trunc_mask.bitmask()
+            for k in 0..8u64 {
+                let bit = 1u32 << k.to_u32()
+                if (done_bits & bit) != 0 {
+                    let idx = i + k
+                    if log_ns.len() >= 7 {
+                        let tk_f = ticks[idx].to_f32()
+                        log_ns[0] += ep_rets[idx] / 200.0
+                        log_ns[1] += tk_f
+                        log_ns[2] += tk_f
+                        if (x_oob_bits & bit) != 0 { log_ns[3] += 1.0 }
+                        if (th_oob_bits & bit) != 0 { log_ns[4] += 1.0 }
+                        if (trunc_bits & bit) != 0 { log_ns[5] += 1.0 }
+                        log_ns[6] += 1.0
+                    }
+                    let (r1, rx) = rand_init(rngs[idx])
+                    let (r2, rxd) = rand_init(r1)
+                    let (r3, rth) = rand_init(r2)
+                    let (r4, rthd) = rand_init(r3)
+                    rngs[idx] = r4
+                    xs[idx] = rx
+                    x_dots[idx] = rxd
+                    thetas[idx] = rth
+                    theta_dots[idx] = rthd
+                    ticks[idx] = 0
+                    ep_rets[idx] = 0.0
+                }
+            }
+        }
+
+        let b = i * 4
+        obs[b] = xs[i]
+        obs[b + 1] = x_dots[i]
+        obs[b + 2] = thetas[i]
+        obs[b + 3] = theta_dots[i]
+        obs[b + 4] = xs[i + 1]
+        obs[b + 5] = x_dots[i + 1]
+        obs[b + 6] = thetas[i + 1]
+        obs[b + 7] = theta_dots[i + 1]
+        obs[b + 8] = xs[i + 2]
+        obs[b + 9] = x_dots[i + 2]
+        obs[b + 10] = thetas[i + 2]
+        obs[b + 11] = theta_dots[i + 2]
+        obs[b + 12] = xs[i + 3]
+        obs[b + 13] = x_dots[i + 3]
+        obs[b + 14] = thetas[i + 3]
+        obs[b + 15] = theta_dots[i + 3]
+        obs[b + 16] = xs[i + 4]
+        obs[b + 17] = x_dots[i + 4]
+        obs[b + 18] = thetas[i + 4]
+        obs[b + 19] = theta_dots[i + 4]
+        obs[b + 20] = xs[i + 5]
+        obs[b + 21] = x_dots[i + 5]
+        obs[b + 22] = thetas[i + 5]
+        obs[b + 23] = theta_dots[i + 5]
+        obs[b + 24] = xs[i + 6]
+        obs[b + 25] = x_dots[i + 6]
+        obs[b + 26] = thetas[i + 6]
+        obs[b + 27] = theta_dots[i + 6]
+        obs[b + 28] = xs[i + 7]
+        obs[b + 29] = x_dots[i + 7]
+        obs[b + 30] = thetas[i + 7]
+        obs[b + 31] = theta_dots[i + 7]
+
+        i += 8
+    }
+}
+
+priv fn default_state(seed: u32) -> State {
+    State {
+        x: 0.0
+        x_dot: 0.0
+        theta: 0.0
+        theta_dot: 0.0
+        tick: 0
+        cart_mass: 1.0
+        pole_mass: 0.1
+        pole_length: 0.5
+        gravity: 9.8
+        force_mag: 10.0
+        tau: 0.02
+        continuous: 0
+        episode_return: 0.0
+        rng: seed
+        log_perf: 0.0
+        log_episode_length: 0.0
+        log_x_term: 0.0
+        log_pole_term: 0.0
+        log_max_term: 0.0
+        log_n: 0.0
+        log_score: 0.0
+    }
+}
+
+test "reset stays within [-0.04, 0.04]" {
+    let s = default_state(42)
+    reset_one(mut s)
+    assert s.x >= -0.04 && s.x <= 0.04
+    assert s.x_dot >= -0.04 && s.x_dot <= 0.04
+    assert s.theta >= -0.04 && s.theta <= 0.04
+    assert s.theta_dot >= -0.04 && s.theta_dot <= 0.04
+    assert s.tick == 0
+}
+
+test "step advances physics and terminates cleanly" {
+    let s = default_state(123)
+    reset_one(mut s)
+    for _ in 0..300u64 {
+        let (_, _, _) = step_one(mut s, 1.0)
+    }
+    assert s.log_n >= 1.0
+}

@@ -1,0 +1,8 @@
+Package {
+    name: "breakout_blood_gpu"
+    version: "0.1.0"
+    entry: "breakout_blood_gpu.main"
+    ffi: Ffi {
+        symbols: ["blood_gpu_tid_x", "blood_gpu_bid_x", "blood_gpu_bdim_x"]
+    }
+}

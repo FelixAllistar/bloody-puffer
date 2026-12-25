@@ -1,0 +1,12 @@
+Package {
+    name: "breakout_blood"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: [
+            "bp_breakout_reset_f32",
+            "bp_breakout_step_f32",
+            "bp_breakout_reset_bf16",
+            "bp_breakout_step_bf16",
+        ]
+    }
+}

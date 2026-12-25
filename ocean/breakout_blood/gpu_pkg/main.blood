@@ -1,0 +1,437 @@
+namespace breakout_blood_gpu;
+
+extern service Gpu {
+    fn tid_x() -> u32 = "blood_gpu_tid_x";
+    fn bid_x() -> u32 = "blood_gpu_bid_x";
+    fn bdim_x() -> u32 = "blood_gpu_bdim_x";
+}
+
+priv const HALF_PADDLE_WIDTH: f32 = 31.0
+priv const Y_OFFSET: f32 = 50.0
+priv const TICK_RATE: f32 = 1.0 / 60.0
+priv const OBS_SIZE: u64 = 118
+priv const MAX_BRICKS: u64 = 108
+
+priv const COL_NONE: i32 = -4
+priv const COL_SIDEWALL: i32 = -3
+priv const COL_BACKWALL: i32 = -2
+priv const COL_PADDLE: i32 = -1
+
+// Must match host Env layout (152 bytes, align 8):
+//   offset  0..20: Log (5 x f32) for PufferLib GPU log_reduce
+//   offset 20..24: num_agents (i32)
+//   offset 24..72: Agent[1] pad (6 x u64 = 48B)
+//   offset 72..80: tag, boundary_reached (2 x i32)
+//   offset 80..152: game state + 128-bit brick mask (18 x 4B)
+@repr(C)
+pub struct GpuEnv {
+    pub log_perf: f32
+    pub log_score: f32
+    pub log_episode_return: f32
+    pub log_episode_length: f32
+    pub log_n: f32
+    pub num_agents: i32
+    pub _agent_pad0: u64
+    pub _agent_pad1: u64
+    pub _agent_pad2: u64
+    pub _agent_pad3: u64
+    pub _agent_pad4: u64
+    pub _agent_pad5: u64
+    pub tag: i32
+    pub boundary_reached: i32
+    pub paddle_x: f32
+    pub paddle_y: f32
+    pub ball_x: f32
+    pub ball_y: f32
+    pub ball_vx: f32
+    pub ball_vy: f32
+    pub paddle_width: f32
+    pub ball_speed: f32
+    pub score: i32
+    pub balls_fired: i32
+    pub hits: i32
+    pub num_balls: i32
+    pub tick: i32
+    pub rng: u32
+    pub brick_mask0: u32
+    pub brick_mask1: u32
+    pub brick_mask2: u32
+    pub brick_mask3: u32
+}
+
+priv struct ColInfo {
+    t: f32
+    overlap: f32
+    x: f32
+    y: f32
+    vx: f32
+    vy: f32
+    brick_index: i32
+}
+
+@inline(always) @overflow(wrap)
+priv fn next_u32(seed: u32) -> u32 {
+    let x = if seed == 0 { 2463534242 } else { seed }
+    let x1 = x ^ (x << 13)
+    let x2 = x1 ^ (x1 >> 17)
+    x2 ^ (x2 << 5)
+}
+
+@inline(always) @overflow(wrap)
+priv fn f32_to_bf16(v: f32) -> u16 {
+    let b = v.to_bits()
+    let lsb = (b >> 16) & 1
+    ((b + 0x7fff + lsb) >> 16).to_u16()
+}
+
+@inline(always) @overflow(wrap)
+priv fn brick_alive(s: GpuEnv, idx: i32) -> bool {
+    let u = idx.to_u32()
+    let w = u >> 5
+    let bit = 1u32 << (u & 31)
+    let word = if w == 0 { s.brick_mask0 } else if w == 1 { s.brick_mask1 } else if w == 2 { s.brick_mask2 } else { s.brick_mask3 }
+    (word & bit) == 0
+}
+
+@inline(always) @overflow(wrap)
+priv fn brick_destroy(mut s: GpuEnv, idx: i32) {
+    let u = idx.to_u32()
+    let w = u >> 5
+    let bit = 1u32 << (u & 31)
+    if w == 0 { s.brick_mask0 = s.brick_mask0 | bit }
+    else if w == 1 { s.brick_mask1 = s.brick_mask1 | bit }
+    else if w == 2 { s.brick_mask2 = s.brick_mask2 | bit }
+    else { s.brick_mask3 = s.brick_mask3 | bit }
+}
+
+@inline(always)
+priv fn calc_vline(
+    xw: f32, yw: f32, hw: f32,
+    x: f32, y: f32, vx: f32, vy: f32, h: f32,
+    mut col: ColInfo,
+) -> bool {
+    let t_new = (xw - x) / vx
+    let topmost = std.f32.min(yw + hw, y + h + vy * t_new)
+    let botmost = std.f32.max(yw, y + vy * t_new)
+    let overlap_new = topmost - botmost
+    if overlap_new > 0.0 && t_new > 0.0 && t_new <= 1.0
+        && (t_new < col.t || (t_new == col.t && overlap_new > col.overlap))
+    {
+        col.t = t_new
+        col.overlap = overlap_new
+        col.x = xw
+        col.y = y + vy * t_new
+        col.vx = -vx
+        col.vy = vy
+        return true
+    }
+    false
+}
+
+@inline(always)
+priv fn calc_hline(
+    xw: f32, yw: f32, ww: f32,
+    x: f32, y: f32, vx: f32, vy: f32, w: f32,
+    mut col: ColInfo,
+) -> bool {
+    let t_new = (yw - y) / vy
+    let rightmost = std.f32.min(xw + ww, x + w + vx * t_new)
+    let leftmost = std.f32.max(xw, x + vx * t_new)
+    let overlap_new = rightmost - leftmost
+    if overlap_new > 0.0 && t_new > 0.0 && t_new <= 1.0
+        && (t_new < col.t || (t_new == col.t && overlap_new > col.overlap))
+    {
+        col.t = t_new
+        col.overlap = overlap_new
+        col.x = x + vx * t_new
+        col.y = yw
+        col.vx = vx
+        col.vy = -vy
+        return true
+    }
+    false
+}
+
+// Fast accurate sin/cos for |x| <= pi/2 (Breakout angles are in [-pi/4, pi/4] and pi/3.25)
+@inline(always)
+priv fn fast_sin_cos(r: f32) -> (f32, f32) {
+    let z = r * r
+    let hi_s = std.f32.fma(z, 0.008_333_333_3, -0.166_666_67)
+    let lo_s = std.f32.fma(z, 0.000_002_755_731_9, -0.000_198_412_7)
+    let s = std.f32.fma(r * z, std.f32.fma(z * z, lo_s, hi_s), r)
+    let hi_c = std.f32.fma(z, 0.041_666_668, -0.5)
+    let mid_c = std.f32.fma(z, -0.000_000_275_573_19, 0.000_024_801_587)
+    let lo_c = std.f32.fma(z, mid_c, -0.001_388_888_9)
+    let c = std.f32.fma(z, std.f32.fma(z * z, lo_c, hi_c), 1.0)
+    (s, c)
+}
+
+@inline(always)
+priv fn reset_round(mut s: GpuEnv) {
+    s.balls_fired = 0
+    s.hits = 0
+    s.ball_speed = 256.0
+    s.paddle_width = 62.0
+    s.paddle_x = 576.0 * 0.5 - 62.0 * 0.5
+    s.paddle_y = 330.0 - 8.0 - 10.0
+    s.ball_x = s.paddle_x + (62.0 * 0.5 - 32.0 * 0.5)
+    s.ball_y = 330.0 * 0.5 - 30.0
+    s.ball_vx = 0.0
+    s.ball_vy = 0.0
+}
+
+@inline(always)
+priv fn reset_one(mut s: GpuEnv) {
+    s.score = 0
+    s.num_balls = 5
+    s.brick_mask0 = 0
+    s.brick_mask1 = 0
+    s.brick_mask2 = 0
+    s.brick_mask3 = 0
+    reset_round(mut s)
+    s.tick = 0
+}
+
+@inline(always) @overflow(wrap)
+priv fn write_obs_one(s: GpuEnv, mut obs: [u16], base: u64) {
+    if base + OBS_SIZE > obs.len() { return }
+    obs[base] = f32_to_bf16(s.paddle_x / 576.0)
+    obs[base + 1] = f32_to_bf16(s.paddle_y / 330.0)
+    obs[base + 2] = f32_to_bf16(s.ball_x / 576.0)
+    obs[base + 3] = f32_to_bf16(s.ball_y / 330.0)
+    obs[base + 4] = f32_to_bf16(s.ball_vx / 512.0)
+    obs[base + 5] = f32_to_bf16(s.ball_vy / 512.0)
+    obs[base + 6] = f32_to_bf16(s.balls_fired.to_f32() / 5.0)
+    obs[base + 7] = f32_to_bf16(s.score.to_f32() / 864.0)
+    obs[base + 8] = f32_to_bf16(s.num_balls.to_f32() / 5.0)
+    obs[base + 9] = f32_to_bf16(s.paddle_width / (2.0 * HALF_PADDLE_WIDTH))
+    for k in 0..MAX_BRICKS {
+        let destroyed = !brick_alive(s, k.to_i32())
+        obs[base + 10 + k] = if destroyed { 0x3f80u16 } else { 0u16 }
+    }
+}
+
+@overflow(wrap)
+pub fn gpu_breakout_reset(
+    mut envs: [GpuEnv],
+    mut obs: [u16],
+    mut rewards: [f32],
+    mut terminals: [f32],
+) needs { Gpu } {
+    let idx = (Gpu.bid_x() * Gpu.bdim_x() + Gpu.tid_x()).to_u64()
+    if idx >= envs.len() || idx >= rewards.len() || idx >= terminals.len() { return }
+    reset_one(mut envs[idx])
+    rewards[idx] = 0.0
+    terminals[idx] = 0.0
+    write_obs_one(envs[idx], mut obs, idx * OBS_SIZE)
+}
+
+@overflow(wrap)
+pub fn gpu_breakout_step(
+    mut envs: [GpuEnv],
+    mut obs: [u16],
+    actions: [f32],
+    mut rewards: [f32],
+    mut terminals: [f32],
+    frameskip: i32,
+) needs { Gpu } {
+    let idx = (Gpu.bid_x() * Gpu.bdim_x() + Gpu.tid_x()).to_u64()
+    if idx >= envs.len() || idx >= actions.len() || idx >= rewards.len() || idx >= terminals.len() { return }
+
+    let action = actions[idx]
+    let rew: f32 = 0.0
+    let term: f32 = 0.0
+    let f = 0
+    while f < frameskip {
+        envs[idx].tick += 1
+        let act: f32 = 0.0
+        if envs[idx].balls_fired == 0 {
+            envs[idx].balls_fired = 1
+            let dir = std.f32.PI / 3.25
+            let (sd, cd) = fast_sin_cos(dir)
+            envs[idx].ball_vy = cd * envs[idx].ball_speed * TICK_RATE
+            envs[idx].ball_vx = sd * envs[idx].ball_speed * TICK_RATE
+            envs[idx].rng = next_u32(envs[idx].rng)
+            if (envs[idx].rng & 1) == 0 {
+                envs[idx].ball_vx = -envs[idx].ball_vx
+            }
+        } else if action == 1.0 {
+            act = -1.0
+        } else if action == 2.0 {
+            act = 1.0
+        }
+
+        envs[idx].paddle_x += act * 620.0 * TICK_RATE
+        if envs[idx].paddle_x < 0.0 {
+            envs[idx].paddle_x = 0.0
+        } else {
+            let max_px = 576.0 - envs[idx].paddle_width
+            if envs[idx].paddle_x > max_px { envs[idx].paddle_x = max_px }
+        }
+
+        let offset = 448.0 * 1.1 * TICK_RATE
+        if envs[idx].ball_x < 0.0 { envs[idx].ball_x += offset }
+        if envs[idx].ball_x > 576.0 { envs[idx].ball_x -= offset }
+        if envs[idx].ball_y < 0.0 { envs[idx].ball_y += offset }
+
+        let ci = ColInfo { t: 2.0, overlap: -1.0, x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, brick_index: COL_NONE }
+
+        // Brick collisions
+        let bx0 = envs[idx].ball_x
+        let bx1 = bx0 + envs[idx].ball_vx
+        let by0 = envs[idx].ball_y
+        let by1 = by0 + envs[idx].ball_vy
+        let y_min = if by0 < by1 { by0 } else { by1 }
+        let r0 = ((y_min - Y_OFFSET) / 12.0).to_i32()
+        if r0 < 0 { r0 = 0 }
+        if r0 < 6 {
+            let x_min = if bx0 < bx1 { bx0 } else { bx1 }
+            let c0 = (x_min / 32.0).to_i32()
+            if c0 < 0 { c0 = 0 }
+            let x_max = if bx1 + 32.0 > bx0 + 32.0 { bx1 + 32.0 } else { bx0 + 32.0 }
+            let c1 = (x_max / 32.0).to_i32()
+            if c1 >= 18 { c1 = 17 }
+            let y_max = if by1 + 32.0 > by0 + 32.0 { by1 + 32.0 } else { by0 + 32.0 }
+            let r1 = ((y_max - Y_OFFSET) / 12.0).to_i32()
+            if r1 >= 6 { r1 = 5 }
+
+            let row = r0
+            while row <= r1 {
+                let col_i = c0
+                while col_i <= c1 {
+                    let b_idx = row * 18 + col_i
+                    if b_idx >= 0 && b_idx < 108 && brick_alive(envs[idx], b_idx) {
+                        let xw = (col_i * 32).to_f32()
+                        let yw = (row * 12).to_f32() + Y_OFFSET
+                        let hit = false
+                        if envs[idx].ball_vx > 0.0 {
+                            if calc_vline(xw, yw, 12.0, bx0 + 32.0, by0, envs[idx].ball_vx, envs[idx].ball_vy, 32.0, mut ci) {
+                                hit = true
+                                ci.x -= 32.0
+                            }
+                        }
+                        if envs[idx].ball_vx < 0.0 {
+                            if calc_vline(xw + 32.0, yw, 12.0, bx0, by0, envs[idx].ball_vx, envs[idx].ball_vy, 32.0, mut ci) {
+                                hit = true
+                            }
+                        }
+                        if envs[idx].ball_vy > 0.0 {
+                            if calc_hline(xw, yw, 32.0, bx0, by0 + 32.0, envs[idx].ball_vx, envs[idx].ball_vy, 32.0, mut ci) {
+                                hit = true
+                                ci.y -= 32.0
+                            }
+                        }
+                        if envs[idx].ball_vy < 0.0 {
+                            if calc_hline(xw, yw + 12.0, 32.0, bx0, by0, envs[idx].ball_vx, envs[idx].ball_vy, 32.0, mut ci) {
+                                hit = true
+                            }
+                        }
+                        if hit { ci.brick_index = b_idx }
+                    }
+                    col_i += 1
+                }
+                row += 1
+            }
+        }
+
+        // Wall collisions
+        if envs[idx].ball_vx < 0.0 {
+            if calc_vline(0.0, 0.0, 330.0, envs[idx].ball_x, envs[idx].ball_y, envs[idx].ball_vx, envs[idx].ball_vy, 32.0, mut ci) {
+                ci.brick_index = COL_SIDEWALL
+            }
+        }
+        if envs[idx].ball_vx > 0.0 {
+            if calc_vline(576.0, 0.0, 330.0, envs[idx].ball_x + 32.0, envs[idx].ball_y, envs[idx].ball_vx, envs[idx].ball_vy, 32.0, mut ci) {
+                ci.x -= 32.0
+                ci.brick_index = COL_SIDEWALL
+            }
+        }
+        if envs[idx].ball_vy < 0.0 {
+            if calc_hline(0.0, 0.0, 576.0, envs[idx].ball_x, envs[idx].ball_y, envs[idx].ball_vx, envs[idx].ball_vy, 32.0, mut ci) {
+                ci.brick_index = COL_BACKWALL
+            }
+        }
+
+        // Paddle collision
+        if envs[idx].ball_y + 32.0 + envs[idx].ball_vy >= envs[idx].paddle_y {
+            if calc_hline(envs[idx].paddle_x, envs[idx].paddle_y, envs[idx].paddle_width, envs[idx].ball_x, envs[idx].ball_y + 32.0, envs[idx].ball_vx, envs[idx].ball_vy, 32.0, mut ci) && ci.t <= 1.0 {
+                ci.y -= 32.0
+                ci.brick_index = COL_PADDLE
+                let base_angle = std.f32.PI / 4.0
+                let rel = ((envs[idx].ball_x + 16.0) - envs[idx].paddle_x) / envs[idx].paddle_width
+                let angle = -base_angle + rel * 2.0 * base_angle
+                let (sa, ca) = fast_sin_cos(angle)
+                envs[idx].ball_vx = sa * envs[idx].ball_speed * TICK_RATE
+                envs[idx].ball_vy = -ca * envs[idx].ball_speed * TICK_RATE
+                envs[idx].hits += 1
+                if (envs[idx].hits & 3) == 0 && envs[idx].ball_speed < 448.0 {
+                    envs[idx].ball_speed += 64.0
+                }
+                if envs[idx].score == 432 {
+                    envs[idx].brick_mask0 = 0
+                    envs[idx].brick_mask1 = 0
+                    envs[idx].brick_mask2 = 0
+                    envs[idx].brick_mask3 = 0
+                }
+            }
+        }
+
+        if ci.brick_index != COL_PADDLE && ci.t <= 1.0 {
+            envs[idx].ball_x = ci.x
+            envs[idx].ball_y = ci.y
+            envs[idx].ball_vx = ci.vx
+            envs[idx].ball_vy = ci.vy
+            if ci.brick_index >= 0 && ci.brick_index < 108 {
+                let row = ci.brick_index / 18
+                let gained = 7 - 3 * (row / 2)
+                envs[idx].score += gained
+                brick_destroy(mut envs[idx], ci.brick_index)
+                rew += gained.to_f32()
+                if row < 3 {
+                    envs[idx].ball_speed = 448.0
+                }
+            }
+            if ci.brick_index == COL_BACKWALL {
+                envs[idx].paddle_width = HALF_PADDLE_WIDTH
+            }
+        }
+        if ci.brick_index == COL_NONE {
+            envs[idx].ball_x += envs[idx].ball_vx
+            envs[idx].ball_y += envs[idx].ball_vy
+        }
+
+        if envs[idx].ball_y >= envs[idx].paddle_y + 8.0 {
+            envs[idx].num_balls -= 1
+            reset_round(mut envs[idx])
+        }
+        if envs[idx].num_balls < 0 || envs[idx].score == 864 {
+            term = 1.0
+            let sc_f = envs[idx].score.to_f32()
+            envs[idx].log_perf += sc_f / 864.0
+            envs[idx].log_score += sc_f
+            envs[idx].log_episode_return += sc_f
+            envs[idx].log_episode_length += envs[idx].tick.to_f32()
+            envs[idx].log_n += 1.0
+            reset_one(mut envs[idx])
+        }
+        f += 1
+    }
+
+    rewards[idx] = rew
+    terminals[idx] = term
+    write_obs_one(envs[idx], mut obs, idx * OBS_SIZE)
+}
+
+// Dummy host root so `blood build --emit ir` emits both kernels cleanly
+pub fn main() -> u8 {
+    provide { Gpu } {
+        let e: Vec<GpuEnv> = []
+        let o: Vec<u16> = []
+        let a: Vec<f32> = []
+        let r: Vec<f32> = []
+        let t: Vec<f32> = []
+        gpu_breakout_reset(mut e, mut o, mut r, mut t)
+        gpu_breakout_step(mut e, mut o, a, mut r, mut t, 3)
+    }
+    0
+}

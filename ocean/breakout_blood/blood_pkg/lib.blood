@@ -1,0 +1,478 @@
+namespace breakout_blood;
+
+priv const NOOP: i32 = 0
+priv const LEFT: i32 = 1
+priv const RIGHT: i32 = 2
+priv const HALF_PADDLE_WIDTH: f32 = 31.0
+priv const Y_OFFSET: f32 = 50.0
+priv const TICK_RATE: f32 = 1.0 / 60.0
+priv const OBS_SIZE: u64 = 118
+priv const MAX_BRICKS: u64 = 108
+
+priv const COL_NONE: i32 = -4
+priv const COL_SIDEWALL: i32 = -3
+priv const COL_BACKWALL: i32 = -2
+priv const COL_PADDLE: i32 = -1
+
+@repr(C)
+pub struct BreakoutState {
+    pub score: i32
+    pub paddle_x: f32
+    pub paddle_y: f32
+    pub ball_x: f32
+    pub ball_y: f32
+    pub ball_vx: f32
+    pub ball_vy: f32
+    pub balls_fired: i32
+    pub initial_paddle_width: f32
+    pub paddle_width: f32
+    pub paddle_height: f32
+    pub paddle_speed: f32
+    pub ball_speed: f32
+    pub initial_ball_speed: f32
+    pub max_ball_speed: f32
+    pub hits: i32
+    pub width: i32
+    pub height: i32
+    pub num_bricks: i32
+    pub brick_rows: i32
+    pub brick_cols: i32
+    pub ball_width: i32
+    pub ball_height: i32
+    pub brick_width: i32
+    pub brick_height: i32
+    pub num_balls: i32
+    pub max_score: i32
+    pub half_max_score: i32
+    pub tick: i32
+    pub frameskip: i32
+    pub continuous: i32
+    pub rng: u32
+    pub bricks: [u8; 108]
+}
+
+priv struct ColInfo {
+    t: f32
+    overlap: f32
+    x: f32
+    y: f32
+    vx: f32
+    vy: f32
+    brick_index: i32
+}
+
+@inline @overflow(wrap)
+priv fn next_u32(seed: u32) -> u32 {
+    let x = if seed == 0 { 2463534242 } else { seed }
+    let x1 = x ^ (x << 13)
+    let x2 = x1 ^ (x1 >> 17)
+    x2 ^ (x2 << 5)
+}
+
+@inline @overflow(wrap)
+priv fn f32_to_bf16(v: f32) -> u16 {
+    let b = v.to_bits()
+    let lsb = (b >> 16) & 1
+    ((b + 0x7fff + lsb) >> 16).to_u16()
+}
+
+@inline
+priv fn calc_vline(
+    xw: f32, yw: f32, hw: f32,
+    x: f32, y: f32, vx: f32, vy: f32, h: f32,
+    mut col: ColInfo,
+) -> bool {
+    let t_new = (xw - x) / vx
+    let topmost = std.f32.min(yw + hw, y + h + vy * t_new)
+    let botmost = std.f32.max(yw, y + vy * t_new)
+    let overlap_new = topmost - botmost
+    if overlap_new > 0.0 && t_new > 0.0 && t_new <= 1.0
+        && (t_new < col.t || (t_new == col.t && overlap_new > col.overlap))
+    {
+        col.t = t_new
+        col.overlap = overlap_new
+        col.x = xw
+        col.y = y + vy * t_new
+        col.vx = -vx
+        col.vy = vy
+        return true
+    }
+    false
+}
+
+@inline
+priv fn calc_hline(
+    xw: f32, yw: f32, ww: f32,
+    x: f32, y: f32, vx: f32, vy: f32, w: f32,
+    mut col: ColInfo,
+) -> bool {
+    let t_new = (yw - y) / vy
+    let rightmost = std.f32.min(xw + ww, x + w + vx * t_new)
+    let leftmost = std.f32.max(xw, x + vx * t_new)
+    let overlap_new = rightmost - leftmost
+    if overlap_new > 0.0 && t_new > 0.0 && t_new <= 1.0
+        && (t_new < col.t || (t_new == col.t && overlap_new > col.overlap))
+    {
+        col.t = t_new
+        col.overlap = overlap_new
+        col.x = x + vx * t_new
+        col.y = yw
+        col.vx = vx
+        col.vy = -vy
+        return true
+    }
+    false
+}
+
+@inline
+priv fn calc_brick_collision(s: BreakoutState, row: i32, col_i: i32, idx: i32, mut ci: ColInfo) {
+    let bx = (col_i * s.brick_width).to_f32()
+    let by = (row * s.brick_height).to_f32() + Y_OFFSET
+    let bw = s.brick_width.to_f32()
+    let bh = s.brick_height.to_f32()
+    let ball_w = s.ball_width.to_f32()
+    let ball_h = s.ball_height.to_f32()
+    let hit = false
+
+    if s.ball_vx > 0.0 {
+        if calc_vline(bx, by, bh, s.ball_x + ball_w, s.ball_y, s.ball_vx, s.ball_vy, ball_h, mut ci) {
+            hit = true
+            ci.x -= ball_w
+        }
+    }
+    if s.ball_vx < 0.0 {
+        if calc_vline(bx + bw, by, bh, s.ball_x, s.ball_y, s.ball_vx, s.ball_vy, ball_h, mut ci) {
+            hit = true
+        }
+    }
+    if s.ball_vy > 0.0 {
+        if calc_hline(bx, by, bw, s.ball_x, s.ball_y + ball_h, s.ball_vx, s.ball_vy, ball_w, mut ci) {
+            hit = true
+            ci.y -= ball_h
+        }
+    }
+    if s.ball_vy < 0.0 {
+        if calc_hline(bx, by + bh, bw, s.ball_x, s.ball_y, s.ball_vx, s.ball_vy, ball_w, mut ci) {
+            hit = true
+        }
+    }
+    if hit {
+        ci.brick_index = idx
+    }
+}
+
+@inline
+priv fn calc_all_brick_collisions(s: BreakoutState, mut ci: ColInfo) {
+    let ball_x = s.ball_x
+    let ball_x_dst = ball_x + s.ball_vx
+    let ball_y = s.ball_y
+    let ball_y_dst = ball_y + s.ball_vy
+    let bw = s.ball_width.to_f32()
+    let bh = s.ball_height.to_f32()
+    let br_w = s.brick_width.to_f32()
+    let br_h = s.brick_height.to_f32()
+
+    let y_min = if ball_y < ball_y_dst { ball_y } else { ball_y_dst }
+    let row_from = ((y_min - Y_OFFSET) / br_h).to_i32()
+    if row_from < 0 { row_from = 0 }
+    if row_from >= s.brick_rows { return }
+
+    let x_min = if ball_x < ball_x_dst { ball_x } else { ball_x_dst }
+    let col_from = (x_min / br_w).to_i32()
+    if col_from < 0 { col_from = 0 }
+
+    let x_max = if ball_x_dst + bw > ball_x + bw { ball_x_dst + bw } else { ball_x + bw }
+    let col_to = (x_max / br_w).to_i32()
+    if col_to >= s.brick_cols { col_to = s.brick_cols - 1 }
+
+    let y_max = if ball_y_dst + bh > ball_y + bh { ball_y_dst + bh } else { ball_y + bh }
+    let row_to = ((y_max - Y_OFFSET) / br_h).to_i32()
+    if row_to >= s.brick_rows { row_to = s.brick_rows - 1 }
+
+    let row = row_from
+    while row <= row_to {
+        let col_i = col_from
+        while col_i <= col_to {
+            let idx = row * s.brick_cols + col_i
+            if idx >= 0 && idx.to_u64() < MAX_BRICKS {
+                if s.bricks[idx.to_u64()] == 0 {
+                    calc_brick_collision(s, row, col_i, idx, mut ci)
+                }
+            }
+            col_i += 1
+        }
+        row += 1
+    }
+}
+
+@inline
+priv fn calc_all_wall_collisions(s: BreakoutState, mut ci: ColInfo) {
+    let w = s.width.to_f32()
+    let h = s.height.to_f32()
+    let bw = s.ball_width.to_f32()
+    let bh = s.ball_height.to_f32()
+
+    if s.ball_vx < 0.0 {
+        if calc_vline(0.0, 0.0, h, s.ball_x, s.ball_y, s.ball_vx, s.ball_vy, bh, mut ci) {
+            ci.brick_index = COL_SIDEWALL
+        }
+    }
+    if s.ball_vx > 0.0 {
+        if calc_vline(w, 0.0, h, s.ball_x + bw, s.ball_y, s.ball_vx, s.ball_vy, bh, mut ci) {
+            ci.x -= bw
+            ci.brick_index = COL_SIDEWALL
+        }
+    }
+    if s.ball_vy < 0.0 {
+        if calc_hline(0.0, 0.0, w, s.ball_x, s.ball_y, s.ball_vx, s.ball_vy, bw, mut ci) {
+            ci.brick_index = COL_BACKWALL
+        }
+    }
+}
+
+@inline
+priv fn calc_paddle_collision(mut s: BreakoutState, mut ci: ColInfo) -> bool {
+    let bw = s.ball_width.to_f32()
+    let bh = s.ball_height.to_f32()
+    if s.ball_y + bh + s.ball_vy < s.paddle_y {
+        return false
+    }
+    if !calc_hline(s.paddle_x, s.paddle_y, s.paddle_width, s.ball_x, s.ball_y + bh, s.ball_vx, s.ball_vy, bw, mut ci)
+        || ci.t > 1.0
+    {
+        return false
+    }
+    ci.y -= bh
+    ci.brick_index = COL_PADDLE
+
+    let base_angle = std.f32.PI / 4.0
+    let rel = ((s.ball_x + bw * 0.5) - s.paddle_x) / s.paddle_width
+    let angle = -base_angle + rel * 2.0 * base_angle
+    let (sa, ca) = std.f32.sin_cos(angle)
+    s.ball_vx = sa * s.ball_speed * TICK_RATE
+    s.ball_vy = -ca * s.ball_speed * TICK_RATE
+    s.hits += 1
+    if (s.hits & 3) == 0 && s.ball_speed < s.max_ball_speed {
+        s.ball_speed += 64.0
+    }
+    if s.score == s.half_max_score {
+        for i in 0..MAX_BRICKS {
+            s.bricks[i] = 0
+        }
+    }
+    true
+}
+
+@inline
+priv fn reset_round(mut s: BreakoutState) {
+    s.balls_fired = 0
+    s.hits = 0
+    s.ball_speed = s.initial_ball_speed
+    s.paddle_width = s.initial_paddle_width
+    s.paddle_x = s.width.to_f32() * 0.5 - s.paddle_width * 0.5
+    s.paddle_y = s.height.to_f32() - s.paddle_height - 10.0
+    s.ball_x = s.paddle_x + (s.paddle_width * 0.5 - s.ball_width.to_f32() * 0.5)
+    s.ball_y = s.height.to_f32() * 0.5 - 30.0
+    s.ball_vx = 0.0
+    s.ball_vy = 0.0
+}
+
+@inline
+priv fn reset_one(mut s: BreakoutState) {
+    s.score = 0
+    s.num_balls = 5
+    for i in 0..MAX_BRICKS {
+        s.bricks[i] = 0
+    }
+    reset_round(mut s)
+    s.tick = 0
+}
+
+@inline(always)
+priv fn step_one_env(mut s: BreakoutState, action: f32, mut log_agg: [f32]) -> (f32, f32) {
+    let rew: f32 = 0.0
+    let term: f32 = 0.0
+    let fs = s.frameskip
+    let f = 0
+    while f < fs {
+        s.tick += 1
+        let act: f32 = 0.0
+        if s.balls_fired == 0 {
+            s.balls_fired = 1
+            let dir = std.f32.PI / 3.25
+            let (sd, cd) = std.f32.sin_cos(dir)
+            s.ball_vy = cd * s.ball_speed * TICK_RATE
+            s.ball_vx = sd * s.ball_speed * TICK_RATE
+            s.rng = next_u32(s.rng)
+            if (s.rng & 1) == 0 {
+                s.ball_vx = -s.ball_vx
+            }
+        } else if action == 1.0 {
+            act = -1.0
+        } else if action == 2.0 {
+            act = 1.0
+        }
+        if s.continuous != 0 {
+            act = action
+        }
+        s.paddle_x += act * s.paddle_speed * TICK_RATE
+        if s.paddle_x <= 0.0 {
+            s.paddle_x = 0.0
+        } else {
+            let max_px = s.width.to_f32() - s.paddle_width
+            if s.paddle_x > max_px { s.paddle_x = max_px }
+        }
+
+        // Wall bounds safety
+        let offset = s.max_ball_speed * 1.1 * TICK_RATE
+        if s.ball_x < 0.0 { s.ball_x += offset }
+        if s.ball_x > s.width.to_f32() { s.ball_x -= offset }
+        if s.ball_y < 0.0 { s.ball_y += offset }
+
+        let ci = ColInfo { t: 2.0, overlap: -1.0, x: 0.0, y: 0.0, vx: 0.0, vy: 0.0, brick_index: COL_NONE }
+        calc_all_brick_collisions(s, mut ci)
+        calc_all_wall_collisions(s, mut ci)
+        let _ = calc_paddle_collision(mut s, mut ci)
+
+        if ci.brick_index != COL_PADDLE && ci.t <= 1.0 {
+            s.ball_x = ci.x
+            s.ball_y = ci.y
+            s.ball_vx = ci.vx
+            s.ball_vy = ci.vy
+            if ci.brick_index >= 0 && ci.brick_index.to_u64() < MAX_BRICKS {
+                let row = ci.brick_index / s.brick_cols
+                let gained = 7 - 3 * (row / 2)
+                s.score += gained
+                s.bricks[ci.brick_index.to_u64()] = 1
+                rew += gained.to_f32()
+                if row < 3 {
+                    s.ball_speed = s.max_ball_speed
+                }
+            }
+            if ci.brick_index == COL_BACKWALL {
+                s.paddle_width = HALF_PADDLE_WIDTH
+            }
+        }
+        if ci.brick_index == COL_NONE {
+            s.ball_x += s.ball_vx
+            s.ball_y += s.ball_vy
+        }
+
+        if s.ball_y >= s.paddle_y + s.paddle_height {
+            s.num_balls -= 1
+            reset_round(mut s)
+        }
+        if s.num_balls < 0 || s.score == s.max_score {
+            term = 1.0
+            if log_agg.len() >= 5 {
+                let sc_f = s.score.to_f32()
+                log_agg[0] += sc_f / s.max_score.to_f32()
+                log_agg[1] += sc_f
+                log_agg[2] += sc_f
+                log_agg[3] += s.tick.to_f32()
+                log_agg[4] += 1.0
+            }
+            reset_one(mut s)
+        }
+        f += 1
+    }
+    (rew, term)
+}
+
+@inline(always)
+priv fn write_obs_f32(s: BreakoutState, mut obs: [f32], base: u64) {
+    if base + OBS_SIZE > obs.len() { return }
+    obs[base] = s.paddle_x / s.width.to_f32()
+    obs[base + 1] = s.paddle_y / s.height.to_f32()
+    obs[base + 2] = s.ball_x / s.width.to_f32()
+    obs[base + 3] = s.ball_y / s.height.to_f32()
+    obs[base + 4] = s.ball_vx / 512.0
+    obs[base + 5] = s.ball_vy / 512.0
+    obs[base + 6] = s.balls_fired.to_f32() / 5.0
+    obs[base + 7] = s.score.to_f32() / 864.0
+    obs[base + 8] = s.num_balls.to_f32() / 5.0
+    obs[base + 9] = s.paddle_width / (2.0 * HALF_PADDLE_WIDTH)
+    for k in 0..MAX_BRICKS {
+        obs[base + 10 + k] = if s.bricks[k] != 0 { 1.0 } else { 0.0 }
+    }
+}
+
+@inline(always)
+priv fn write_obs_bf16(s: BreakoutState, mut obs: [u16], base: u64) {
+    if base + OBS_SIZE > obs.len() { return }
+    obs[base] = f32_to_bf16(s.paddle_x / s.width.to_f32())
+    obs[base + 1] = f32_to_bf16(s.paddle_y / s.height.to_f32())
+    obs[base + 2] = f32_to_bf16(s.ball_x / s.width.to_f32())
+    obs[base + 3] = f32_to_bf16(s.ball_y / s.height.to_f32())
+    obs[base + 4] = f32_to_bf16(s.ball_vx / 512.0)
+    obs[base + 5] = f32_to_bf16(s.ball_vy / 512.0)
+    obs[base + 6] = f32_to_bf16(s.balls_fired.to_f32() / 5.0)
+    obs[base + 7] = f32_to_bf16(s.score.to_f32() / 864.0)
+    obs[base + 8] = f32_to_bf16(s.num_balls.to_f32() / 5.0)
+    obs[base + 9] = f32_to_bf16(s.paddle_width / (2.0 * HALF_PADDLE_WIDTH))
+    for k in 0..MAX_BRICKS {
+        obs[base + 10 + k] = if s.bricks[k] != 0 { 0x3f80u16 } else { 0u16 }
+    }
+}
+
+@export("bp_breakout_reset_f32")
+pub fn bp_breakout_reset_f32(mut states: [BreakoutState], mut obs: [f32]) {
+    let n = states.len()
+    if obs.len() < n * OBS_SIZE { return }
+    for i in 0..n {
+        reset_one(mut states[i])
+        write_obs_f32(states[i], mut obs, i * OBS_SIZE)
+    }
+}
+
+@export("bp_breakout_step_f32")
+pub fn bp_breakout_step_f32(
+    mut states: [BreakoutState],
+    mut obs: [f32],
+    actions: [f32],
+    mut rewards: [f32],
+    mut terminals: [f32],
+    mut log_agg: [f32],
+) {
+    let n = states.len()
+    if obs.len() < n * OBS_SIZE || actions.len() < n || rewards.len() < n || terminals.len() < n {
+        return
+    }
+    for i in 0..n {
+        let (r, t) = step_one_env(mut states[i], actions[i], mut log_agg)
+        rewards[i] = r
+        terminals[i] = t
+        write_obs_f32(states[i], mut obs, i * OBS_SIZE)
+    }
+}
+
+@export("bp_breakout_reset_bf16")
+pub fn bp_breakout_reset_bf16(mut states: [BreakoutState], mut obs: [u16]) {
+    let n = states.len()
+    if obs.len() < n * OBS_SIZE { return }
+    for i in 0..n {
+        reset_one(mut states[i])
+        write_obs_bf16(states[i], mut obs, i * OBS_SIZE)
+    }
+}
+
+@export("bp_breakout_step_bf16")
+pub fn bp_breakout_step_bf16(
+    mut states: [BreakoutState],
+    mut obs: [u16],
+    actions: [f32],
+    mut rewards: [f32],
+    mut terminals: [f32],
+    mut log_agg: [f32],
+) {
+    let n = states.len()
+    if obs.len() < n * OBS_SIZE || actions.len() < n || rewards.len() < n || terminals.len() < n {
+        return
+    }
+    for i in 0..n {
+        let (r, t) = step_one_env(mut states[i], actions[i], mut log_agg)
+        rewards[i] = r
+        terminals[i] = t
+        write_obs_bf16(states[i], mut obs, i * OBS_SIZE)
+    }
+}

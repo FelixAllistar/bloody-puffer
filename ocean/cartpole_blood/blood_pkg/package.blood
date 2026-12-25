@@ -1,0 +1,7 @@
+Package {
+    name: "cartpole_blood"
+    version: "0.1.0"
+    ffi: Ffi {
+        symbols: ["bp_cartpole_reset", "bp_cartpole_reset_batch", "bp_cartpole_step", "bp_cartpole_step_batch", "bp_cartpole_step_simd8"]
+    }
+}

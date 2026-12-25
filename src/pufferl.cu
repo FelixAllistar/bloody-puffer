@@ -1178,10 +1178,14 @@ static void* vec_thread_main(void* arg) {
             memset(&vec->rewards[agent_start], 0, apb * sizeof(float));
             memset(&vec->terminals[agent_start], 0, apb * sizeof(float));
             clock_gettime(CLOCK_MONOTONIC, &t0);
+#ifdef PUF_CPU_STEP_BATCH
+            PUF_CPU_STEP_BATCH(vec, env_start, env_count, agent_start, apb);
+#else
             #pragma omp parallel for schedule(static) num_threads(vec->num_workers)
             for (int i = env_start; i < env_start + env_count; i++) {
                 puf_step(&envs[i]);
             }
+#endif
             clock_gettime(CLOCK_MONOTONIC, &t1);
             my_accum[PROF_ENV] += (t1.tv_sec - t0.tv_sec) * 1000.0f
                 + (t1.tv_nsec - t0.tv_nsec) / 1e6f;
@@ -1205,10 +1209,14 @@ static void env_restart(PuffeRL* p) {
     if (PUF_BACKEND == PUF_GPU) {
         puf_reset(vec->envs);
     } else {
+#ifdef PUF_CPU_RESET_BATCH
+        PUF_CPU_RESET_BATCH(vec);
+#else
         #pragma omp parallel for schedule(static) num_threads(vec->num_workers)
         for (int i = 0; i < vec->size; i++) {
             puf_reset(&vec->envs[i]);
         }
+#endif
         cpu_upload(p, 0, vec->total_agents, p->default_stream);
     }
     for (int b = 0; b < p->num_policies; b++) {

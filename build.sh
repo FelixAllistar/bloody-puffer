@@ -198,6 +198,28 @@ elif [ "$ENV" = "nethack" ]; then
                -I./$NLE_DIR/build/_deps/deboost_context-src/include)
     EXTRA_LDFLAGS+=(-L"$NETHACK_LIB_DIR" -lnethack
                     -Xlinker -rpath -Xlinker "$NETHACK_LIB_DIR" -ldl)
+elif [ "$ENV" = "cartpole_blood" ] || [ "$ENV" = "breakout_blood" ]; then
+    SRC_DIR="ocean/$ENV"
+    BLOOD_BIN="${BLOOD_BIN:-$HOME/.blood/bin/blood}"
+    if [ ! -x "$BLOOD_BIN" ]; then
+        BLOOD_BIN="$(command -v blood || true)"
+    fi
+    if [ -z "$BLOOD_BIN" ]; then
+        echo "Error: blood compiler not found (set BLOOD_BIN or add ~/.blood/bin to PATH)" >&2
+        exit 1
+    fi
+    SHORT="${ENV%_blood}"
+    if [ "$USE_GPU_ENV" = "1" ] && [ -d "$SRC_DIR/gpu_pkg" ]; then
+        GPU_SM=$(nvidia-smi --query-gpu=compute_cap --format=csv,noheader 2>/dev/null | head -n 1 | tr -d ' .' || echo "61")
+        GPU_IR_DIR="build/${ENV}_gpu_ir"
+        rm -rf "$GPU_IR_DIR"
+        (cd "$SRC_DIR/gpu_pkg" && "$BLOOD_BIN" build --emit ir -o "../../../$GPU_IR_DIR")
+        python3 "$SRC_DIR/blood_to_ptx.py" "$GPU_IR_DIR" "$SRC_DIR/${ENV}.ptx" "sm_${GPU_SM}"
+        EXTRA_LDFLAGS+=(-L/usr/local/cuda/lib64/stubs -lcuda)
+    else
+        (cd "$SRC_DIR/blood_pkg" && "$BLOOD_BIN" build "$ENV" --emit staticlib --emit-header "../blood_${SHORT}_ffi.h" -o "../lib${ENV}.a")
+        LINK_ARCHIVES+=("$SRC_DIR/lib${ENV}.a")
+    fi
 elif [ -d "ocean/$ENV" ]; then
     SRC_DIR="ocean/$ENV"
 else
